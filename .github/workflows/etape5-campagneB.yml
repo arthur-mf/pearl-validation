@@ -148,6 +148,8 @@ jobs:
         continue-on-error: true
         run: |
           mkdir -p journaux
+          # Les artefacts Actions ne préservent pas le bit d'exécution : on le rétablit.
+          chmod +x "$GITHUB_WORKSPACE/build/harnais_a"
           cd "cas/${{ matrix.lot }}"
           set +e
           "$GITHUB_WORKSPACE/build/harnais_a" cas.tsv observe.tsv 10 > "$GITHUB_WORKSPACE/journaux/05-harnais.log" 2>&1
