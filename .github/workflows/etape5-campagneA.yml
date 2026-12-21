@@ -1,0 +1,182 @@
+# Étape 5, campagne A du plan de validation du vérificateur Rust de Pearl : mise en défaut.
+#
+# Change de question par rapport aux étapes 2 et 3 : au lieu de demander si le vérificateur fait
+# ce qui est écrit, on cherche des contre-exemples. Les attendus sont des propriétés de sécurité
+# fixées par etape5/generer_cas.py avant toute exécution du vérificateur :
+#   - A1 : toute altération (octet par octet) d'un certificat accepté doit être rejetée ;
+#   - A2 : aucune malleabilité de sérialisation (octets ajoutés, troncatures, confusion de
+#     versions, variantes de PlainProof) ne doit être acceptée ;
+#   - A3 : les paramètres limites (nBits compacts invalides, cert_version inconnues, rang aux
+#     frontières) ne doivent jamais produire une acceptation ni sortir du contrat de codes.
+#
+# Lots :
+#   rapide         A1 données publiques et en-têtes exhaustifs sur les 12 blocs du mainnet et les
+#                  fixtures, A2 formats, A3 paramètres (~10 000 cas) ;
+#   preuve100000qN A1 altération exhaustive du proof blob du bloc 100 000 (V3, actif sur le
+#                  mainnet), découpé en 4 intervalles d'offsets pour paralléliser (~178 000 cas).
+#
+# Chaque lot tourne en C1 (RUSTFLAGS de la CI, avec overflow-checks et debug-assertions) et en C2
+# (compilation de production) : toute différence de décision entre les deux configurations
+# révèle un dépassement d'entier ou un comportement dépendant des assertions.
+#
+# harnais_a.c isole chaque cas dans un processus fils : un crash du vérificateur est enregistré
+# et la campagne continue. verdict.py confronte les observations aux attendus et échoue en cas
+# d'acceptation inattendue, de crash, de code hors contrat ou de cas non exécuté.
+
+name: Etape 5 - campagne A
+
+on:
+  workflow_dispatch:
+    inputs:
+      pearl_ref:
+        description: Commit Pearl à tester
+        required: true
+        default: 18ef9a0f796bba988ff2ce7220854aa8ae09af6f
+
+permissions:
+  contents: read
+
+env:
+  PEARL_REPO: pearl-research-labs/pearl
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  campagne:
+    name: ${{ matrix.lot }} · ${{ matrix.config }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 240
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [C1, C2]
+        lot: [rapide, preuve100000q1, preuve100000q2, preuve100000q3, preuve100000q4]
+    env:
+      LOGS: ${{ github.workspace }}/journaux
+      W: ${{ github.workspace }}/travail
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      P: ${{ github.workspace }}/pearl
+      O: ${{ github.workspace }}/outils/etape5
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Paramètres de configuration
+        run: |
+          if [ "${{ matrix.config }}" = C1 ]; then
+            echo "RUSTFLAGS=-Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0" >> "$GITHUB_ENV"
+            echo "CACHE_CMD=cargo run --release --bin build_cache" >> "$GITHUB_ENV"
+          else
+            echo "RUSTFLAGS=" >> "$GITHUB_ENV"
+            echo "CACHE_CMD=cargo run --release --no-default-features --bin build_cache src/v4/api/v4_cache.bin src/v2/circuit/v2_cache.bin src/v1/v1_cache.bin" >> "$GITHUB_ENV"
+          fi
+          case "${{ matrix.lot }}" in
+            rapide)         echo "GENARGS=rapide" >> "$GITHUB_ENV" ;;
+            preuve100000q1) echo "GENARGS=preuve --hauteur 100000 --quart 1 --quarts 4" >> "$GITHUB_ENV" ;;
+            preuve100000q2) echo "GENARGS=preuve --hauteur 100000 --quart 2 --quarts 4" >> "$GITHUB_ENV" ;;
+            preuve100000q3) echo "GENARGS=preuve --hauteur 100000 --quart 3 --quarts 4" >> "$GITHUB_ENV" ;;
+            preuve100000q4) echo "GENARGS=preuve --hauteur 100000 --quart 4 --quarts 4" >> "$GITHUB_ENV" ;;
+            *) exit 1 ;;
+          esac
+      - name: Environnement avant
+        run: |
+          mkdir -p "$W" "$LOGS"
+          bash outils/scripts/environnement.sh avant pearl
+
+      # Attendus : propriétés de sécurité fixées avant toute exécution du vérificateur.
+      - name: 01 génération des cas
+        continue-on-error: true
+        run: $E 01-generation "$W" python3 "$O/generer_cas.py" "$P" "$GITHUB_WORKSPACE/outils/etape3/blocs" "$W" $GENARGS
+
+      # Vérificateur testé.
+      - name: 02 cache des circuits
+        continue-on-error: true
+        run: $E 02-build-cache "$P/zk-pow" $CACHE_CMD
+      - name: 03 zk_pow_ffi
+        continue-on-error: true
+        run: $E 03-ffi-build "$P/zk-pow/bindings/go" cargo build --release
+      - name: 04 compilation du harnais
+        continue-on-error: true
+        run: $E 04-harnais-build "$W" gcc -O2 -std=c11 -Wall -Wextra -I "$P/zk-pow/bindings/go" -o harnais_a "$O/harnais_a.c" "$P/zk-pow/bindings/go/target/release/libzk_pow_ffi.a" -ldl -lpthread -lm -lgcc_s
+      - name: 05 exécution des cas
+        continue-on-error: true
+        run: $E 05-harnais "$W" ./harnais_a cas.tsv observe.tsv
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: 06 verdict
+        if: always()
+        continue-on-error: true
+        run: |
+          python3 "$O/verdict.py" cas "$W/attendus.json" "$W/observe.tsv" "$LOGS/rapport.md" "$LOGS/rapport.json"
+          cp "$W/observe.tsv" "$LOGS/" 2>/dev/null || true
+          if [ "${{ matrix.lot }}" = rapide ]; then
+            cp "$W/cas.tsv" "$W/attendus.json" "$LOGS/" 2>/dev/null || true
+          fi
+          cat "$LOGS/rapport.md" >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-etape5-${{ matrix.config }}-${{ matrix.lot }}
+          path: journaux
+      - name: Verdict
+        if: always()
+        run: |
+          python3 - "$LOGS" <<'EOF'
+          import json, pathlib, sys
+          logs = pathlib.Path(sys.argv[1])
+          echecs = [json.loads(p.read_text())["etape"] for p in logs.glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          rapport = logs / "rapport.json"
+          alertes = 0
+          if rapport.exists():
+            data = json.loads(rapport.read_text(encoding="utf-8"))
+            alertes = len(data["alertes"])
+            print("Alertes critiques :", alertes)
+            print("Panics interceptés :", len(data["paniques"]))
+            print("Écarts de code :", len(data["ecarts"]))
+          else:
+            print("Aucun rapport de verdict produit")
+          sys.exit(1 if echecs or alertes or not rapport.exists() else 0)
+          EOF
+
+  synthese:
+    name: Synthèse de la campagne A
+    runs-on: ubuntu-latest
+    needs: [campagne]
+    if: always()
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: journaux-etape5-*
+          path: artefacts
+      - name: Synthèse
+        continue-on-error: true
+        run: |
+          python3 outils/etape5/verdict.py synthese artefacts synthese.md
+          echo "SYNTHESE_CODE=$?" >> "$GITHUB_ENV"
+          cat synthese.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: synthese-etape5-campagneA
+          path: synthese.md
+      - name: Verdict final
+        if: always()
+        run: exit "${SYNTHESE_CODE:-1}"

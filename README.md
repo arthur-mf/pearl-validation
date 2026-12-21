@@ -35,6 +35,43 @@ Les résultats attendus sont fixés par `etape3/corpus.py` avant toute exécutio
 - `etape3/harnais.c` appelle les fonctions de l’interface C, cas par cas, et note le code de retour et le message.
 - `etape3/matrice.py` confronte les observations aux attendus et produit la matrice de conformité.
 
+## Étape 5 : campagne A — mise en défaut
+
+Les étapes 2 et 3 demandaient si le vérificateur fait ce qui est écrit. La campagne A change de
+question : elle cherche des contre-exemples. Le workflow
+[`etape5-campagneA.yml`](.github/workflows/etape5-campagneA.yml) se lance à la main, comme les
+précédents, et teste le même commit par défaut.
+
+Les attendus ne sont plus des décisions publiées mais des propriétés de sécurité, fixées par
+`etape5/generer_cas.py` avant toute exécution du vérificateur : tout certificat intact doit être
+accepté (témoin), toute altération d'un certificat accepté doit être rejetée, et aucune entrée ne
+doit sortir du contrat de codes de l'interface C (0, 1, 2). Les cas dont le résultat dépend de
+détails non documentés sont en observation, sans verdict.
+
+- **A1 — altérations exhaustives** : chaque octet des données publiques et de chaque champ de
+  l'en-tête des 12 blocs du mainnet et des fixtures, muté par XOR 0x01, XOR 0xFF ou forçage à 0x00 ;
+  altération exhaustive du proof blob du bloc 100 000 (V3), découpée en 4 jobs parallèles.
+- **A2 — malleabilité** : octets ajoutés en fin de preuve ou de données publiques, troncatures à
+  de nombreuses longueurs, confusion de versions, variantes de `PlainProof` (dont la troncature
+  d'un octet, suspecte via `deserialize_compat`), et grosses parts : le header FFI avertit que
+  `verify_plain_proof_ffi` ne borne pas `pp_len`.
+- **A3 — paramètres limites** : `nbits_override` et nBits d'en-tête invalides (mantisse négative,
+  cible nulle, overflow du format compact), `cert_version` inconnues, rang aux frontières du
+  plancher de 128 pour `check_rank_penalty`.
+
+Chaque lot tourne en C1 (RUSTFLAGS de la CI, avec `overflow-checks` et `debug-assertions`) et en
+C2 (compilation de production) : toute différence de décision entre les deux révèle un
+dépassement d'entier ou un comportement dépendant des assertions.
+
+- `etape5/generer_cas.py` génère les cas et leurs attendus, sans exécuter le vérificateur. Il
+  réutilise l'authentification des blocs d'`etape3/corpus.py`.
+- `etape5/harnais_a.c` applique les mutations en mémoire (aucun fichier par mutation) et isole
+  chaque cas dans un processus fils sous Unix : un crash du vérificateur est enregistré et la
+  campagne continue. Sous Windows, les cas s'enchaînent sans isolation.
+- `etape5/verdict.py` confronte les observations aux attendus : acceptation inattendue, crash,
+  code hors contrat et cas non exécuté sont des alertes critiques ; les messages évoquant un panic
+  Rust intercepté par le FFI et les écarts de code sont rapportés sans faire échouer le job.
+
 ## Scripts
 
 - `scripts/etape.sh` exécute une commande, journalise sa sortie et enregistre son code de retour.
