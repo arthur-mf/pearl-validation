@@ -29,6 +29,7 @@ RESULT = re.compile(
 )
 GO_TEST = re.compile(r"^\s*--- (PASS|FAIL|SKIP): (\S+)")
 GO_PKG = re.compile(r"^(ok|FAIL|---|\?)\s+(\S+)\s")
+PYTEST_RESUME = re.compile(r"^=+ (.*?) in [0-9.]+s.*=+$")
 
 
 def statut(brut: str) -> dict:
@@ -148,6 +149,30 @@ def lire_pytest(chemin: pathlib.Path) -> list[dict]:
     ]
 
 
+def lire_resume_pytest(etape: str, lignes: list[str]) -> list[dict]:
+    """Résumé seul, pour un journal pytest sans rapport JUnit (journaux officiels)."""
+    for ligne in reversed(lignes):
+        m = PYTEST_RESUME.match(ligne.strip())
+        if m:
+            compte = {k: 0 for k in ("passed", "failed", "skipped", "error")}
+            for n, k in re.findall(r"(\d+) (passed|failed|skipped|errors?)", m.group(1)):
+                compte["error" if k.startswith("error") else k] += int(n)
+            return [
+                {
+                    "etape": "pytest",
+                    "suite": "pytest py-pearl-mining/tests",
+                    "tests": {},
+                    "resume": {
+                        "resultat": "ok" if compte["failed"] + compte["error"] == 0 else "FAILED",
+                        "reussis": compte["passed"],
+                        "echecs": compte["failed"] + compte["error"],
+                        "ignores": compte["skipped"],
+                    },
+                }
+            ]
+    return []
+
+
 def lire_cles(chemin: pathlib.Path) -> dict:
     if not chemin.exists():
         return {}
@@ -179,13 +204,17 @@ def main() -> None:
         etapes.append(json.loads(f.read_text(encoding="utf-8")))
 
     suites: list[dict] = []
+    rapports_junit = sorted(dossier.glob("*.xml"))
     for log in sorted(dossier.glob("*.log")):
         lignes = [ANSI.sub("", l).rstrip("\r") for l in log.read_text(encoding="utf-8", errors="replace").splitlines()]
         if any(GO_TEST.match(l) for l in lignes):
             suites += lire_go(log.stem, lignes)
-        else:
-            suites += lire_cargo(log.stem, lignes)
-    for xml in sorted(dossier.glob("*.xml")):
+            continue
+        trouvees = lire_cargo(log.stem, lignes)
+        if not trouvees and not rapports_junit:
+            trouvees = lire_resume_pytest(log.stem, lignes)
+        suites += trouvees
+    for xml in rapports_junit:
         suites += lire_pytest(xml)
 
     resultat = {

@@ -18,10 +18,10 @@ def cle_suite(s: dict) -> str:
     return f"{s['etape']} · {s['suite']}"
 
 
-def comparer_job(job: str, copies: dict) -> dict:
-    a, b = copies.get("a"), copies.get("b")
+def comparer_job(job: str, copies: dict, paire: tuple = ("a", "b")) -> dict:
+    a, b = copies.get(paire[0]), copies.get(paire[1])
     if not a or not b:
-        return {"job": job, "verdict": "incomplet", "manque": [c for c in ("a", "b") if c not in copies]}
+        return {"job": job, "verdict": "incomplet", "manque": [c for c in paire if c not in copies]}
 
     ecarts = []
 
@@ -60,7 +60,7 @@ def comparer_job(job: str, copies: dict) -> dict:
         empreintes[fichier] = {"identique": identique, "a": emp_a.get(fichier), "b": emp_b.get(fichier)}
 
     totaux = {}
-    for copie, r in (("a", a), ("b", b)):
+    for copie, r in ((paire[0], a), (paire[1], b)):
         t = {"reussis": 0, "echecs": 0, "ignores": 0}
         for s in r["suites"]:
             for k in t:
@@ -70,31 +70,37 @@ def comparer_job(job: str, copies: dict) -> dict:
 
     return {
         "job": job,
+        "paire": list(paire),
         "verdict": "identique" if not ecarts else "ecarts",
         "totaux": totaux,
         "ecarts": ecarts,
         "empreintes": empreintes,
-        "faits": {"a": a["faits"]["apres"], "b": b["faits"]["apres"]},
+        "faits": {paire[0]: a["faits"]["apres"], paire[1]: b["faits"]["apres"]},
     }
 
 
 def main() -> None:
+    args = sys.argv[1:]
+    paire = ("a", "b")
+    if args and args[0].startswith("--paire="):
+        paire = tuple(args.pop(0).split("=", 1)[1].split(","))
     par_job: dict = defaultdict(dict)
-    for chemin in sys.argv[1:]:
+    for chemin in args:
         r = json.loads(pathlib.Path(chemin).read_text(encoding="utf-8"))
         par_job[r["job"]][r["copie"]] = r
 
-    rapport = [comparer_job(job, copies) for job, copies in sorted(par_job.items())]
+    rapport = [comparer_job(job, copies, paire) for job, copies in sorted(par_job.items())]
     pathlib.Path("comparaison.json").write_text(json.dumps(rapport, indent=1, ensure_ascii=False), encoding="utf-8")
 
-    print("# Comparaison des copies A et B\n")
-    print("| Job | Verdict | Copie A : réussis / échecs / ignorés | Copie B : réussis / échecs / ignorés | Étapes en échec (A ; B) |")
+    x, y = paire
+    print(f"# Comparaison des copies {x} et {y}\n")
+    print(f"| Job | Verdict | {x} : réussis / échecs / ignorés | {y} : réussis / échecs / ignorés | Étapes en échec ({x} ; {y}) |")
     print("|---|---|---|---|---|")
     for j in rapport:
         if j["verdict"] == "incomplet":
             print(f"| {j['job']} | incomplet, copie manquante : {', '.join(j['manque'])} | | | |")
             continue
-        ta, tb = j["totaux"]["a"], j["totaux"]["b"]
+        ta, tb = j["totaux"][x], j["totaux"][y]
         print(
             f"| {j['job']} | {j['verdict']} | {ta['reussis']} / {ta['echecs']} / {ta['ignores']} | "
             f"{tb['reussis']} / {tb['echecs']} / {tb['ignores']} | "
@@ -104,7 +110,7 @@ def main() -> None:
         if j["verdict"] == "incomplet":
             continue
         print(f"\n## {j['job']}\n")
-        f = j["faits"]["a"]
+        f = j["faits"][x]
         print(f"Toolchain : `{f.get('rustc_zk_pow')}` · image `{f.get('image')}` · révision `{f.get('pearl_head')}`\n")
         if j["empreintes"]:
             print("| Fichier | Empreintes A et B |")
