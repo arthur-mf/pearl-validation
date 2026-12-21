@@ -1,0 +1,154 @@
+# Étape 3 du plan de validation du vérificateur Rust de Pearl : mesure de la conformité.
+#
+# Pour chaque configuration obligatoire (C1 : RUSTFLAGS de la CI officielle ; C2 : compilation de
+# production sans RUSTFLAGS), compile l'interface C officielle (libzk_pow_ffi.a), puis rejoue un
+# corpus de cas dont les résultats attendus viennent de sources publiées :
+#   - les 12 blocs des points de contrôle du mainnet, authentifiés par params.go ;
+#   - les fixtures officielles de zk-pow et les altérations des tests officiels ;
+#   - les tests officiels de dérivation des graines et d'éligibilité, avec un recalcul
+#     indépendant des vecteurs épinglés depuis le guide V3.
+# Les attendus sont fixés par etape3/corpus.py avant toute exécution du vérificateur.
+
+name: Etape 3 - conformite
+
+on:
+  workflow_dispatch:
+    inputs:
+      pearl_ref:
+        description: Commit Pearl à valider
+        required: true
+        default: 18ef9a0f796bba988ff2ce7220854aa8ae09af6f
+
+permissions:
+  contents: read
+
+env:
+  PEARL_REPO: pearl-research-labs/pearl
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  conformite:
+    name: Conformité ${{ matrix.config }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          # C1 : commandes et RUSTFLAGS du job FFI de rust_ci.yml.
+          - config: C1
+            rustflags: -Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0
+            cache: cargo run --release --bin build_cache
+          # C2 : commandes de Taskfile.yml (build:zk-cache, build:zk-gobind), sans RUSTFLAGS.
+          - config: C2
+            rustflags: ""
+            cache: cargo run --release --no-default-features --bin build_cache src/v4/api/v4_cache.bin src/v2/circuit/v2_cache.bin src/v1/v1_cache.bin
+    env:
+      RUSTFLAGS: ${{ matrix.rustflags }}
+      LOGS: ${{ github.workspace }}/journaux
+      W: ${{ github.workspace }}/travail
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      P: ${{ github.workspace }}/pearl
+      O: ${{ github.workspace }}/outils/etape3
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: Environnement avant
+        run: |
+          mkdir -p "$W"
+          bash outils/scripts/environnement.sh avant pearl
+
+      # Attendus : fixés avant toute exécution du vérificateur.
+      - name: 01 corpus et authentification des blocs
+        continue-on-error: true
+        run: $E 01-corpus "$GITHUB_WORKSPACE" python3 "$O/corpus.py" "$P" "$O/blocs" "$W"
+      - name: 02 recalcul indépendant des graines
+        continue-on-error: true
+        run: $E 02-graines "$GITHUB_WORKSPACE" uv run --no-project --python 3.12 --with blake3==1.0.12 python "$O/graines.py" "$P/zk-pow/src/v2/api/seed.rs" "$W/graines.json"
+
+      # Vérificateur testé.
+      - name: 03 cache des circuits
+        continue-on-error: true
+        run: $E 03-build-cache "$P/zk-pow" ${{ matrix.cache }}
+      - name: 04 zk_pow_ffi
+        continue-on-error: true
+        run: $E 04-ffi-build "$P/zk-pow/bindings/go" cargo build --release
+      - name: 05 compilation du harnais C
+        continue-on-error: true
+        run: $E 05-harnais-build "$W" gcc -O2 -std=c11 -Wall -Wextra -I "$P/zk-pow/bindings/go" -o harnais "$O/harnais.c" "$P/zk-pow/bindings/go/target/release/libzk_pow_ffi.a" -ldl -lpthread -lm -lgcc_s
+      - name: 06 exécution du corpus
+        continue-on-error: true
+        run: $E 06-harnais "$W" ./harnais cas.tsv observe.tsv
+      - name: 07 tests officiels de dérivation et d'éligibilité
+        continue-on-error: true
+        run: $E 07-tests-lib "$P/zk-pow" cargo test --release --features embedded_cache --lib -- v2::api::seed ffi::tests --test-threads=1
+      - name: 08 tests officiels de vérification (e2e_fixture_test)
+        continue-on-error: true
+        run: $E 08-tests-e2e "$P/zk-pow" cargo test --release --features embedded_cache --test e2e_fixture_test -- verify --test-threads=1
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: Matrice
+        if: always()
+        run: |
+          python3 "$O/matrice.py" config ${{ matrix.config }} "$W" "$LOGS" > /dev/null
+          cp "$W"/attendus.json "$W"/authentification.json "$W"/cas.tsv "$LOGS"/ 2>/dev/null || true
+          cp "$W"/observe.tsv "$W"/graines.json "$LOGS"/ 2>/dev/null || true
+          cat "$LOGS/matrice-${{ matrix.config }}.md" >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-etape3-${{ matrix.config }}
+          path: journaux
+      - name: Verdict
+        run: |
+          python3 - "$LOGS" ${{ matrix.config }} <<'EOF'
+          import json, pathlib, sys
+          logs, config = pathlib.Path(sys.argv[1]), sys.argv[2]
+          echecs = [json.loads(p.read_text())["etape"] for p in logs.glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          matrice = json.loads((logs / f"matrice-{config}.json").read_text(encoding="utf-8"))
+          ecarts = [e["id"] for e in matrice["elements"] if e["statut"] == "Écart"]
+          print("Écarts :", ", ".join(ecarts) or "aucun")
+          sys.exit(1 if echecs or ecarts else 0)
+          EOF
+
+  synthese:
+    name: Synthèse C1 et C2
+    runs-on: ubuntu-latest
+    needs: [conformite]
+    if: always()
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: journaux-etape3-*
+          path: artefacts
+      - name: Matrice réunie
+        run: |
+          python3 outils/etape3/matrice.py synthese synthese artefacts/*/matrice-C*.json > /dev/null
+          cat synthese/matrice.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: synthese-etape3
+          path: synthese

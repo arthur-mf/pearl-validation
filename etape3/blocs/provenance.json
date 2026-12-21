@@ -1,0 +1,65 @@
+{
+ "source": "https://blockbook.pearlnetwork.net/api/v2/rawblock/<hauteur>",
+ "blocs": {
+  "10000": {
+   "recupere_le": "2026-12-21T13:28:08+00:00",
+   "octets": 60068,
+   "sha256": "12fec31a15c5b79268f8992cdbdd93f450cad717c99db50c8d46cc8009d245dc"
+  },
+  "20000": {
+   "recupere_le": "2026-12-21T13:28:10+00:00",
+   "octets": 60068,
+   "sha256": "68ae21c4b8415681a05922c14aa4afff2fdd39e470db9a5dd48590afaac9d8a7"
+  },
+  "30000": {
+   "recupere_le": "2026-12-21T13:28:12+00:00",
+   "octets": 60068,
+   "sha256": "539c6069ab2d0105a11d0e95577f0a9d9427a4954df6515a6cf37d0856614a7f"
+  },
+  "40000": {
+   "recupere_le": "2026-12-21T13:28:13+00:00",
+   "octets": 60069,
+   "sha256": "7f01a712cb1fdb817af3e729042dc4c00a50279219cbac49073cbb6322802988"
+  },
+  "50000": {
+   "recupere_le": "2026-12-21T13:28:15+00:00",
+   "octets": 61237,
+   "sha256": "602fe6987ba97a96c62b0609cf1799a3bc29c102c2fc643206825e280c9752a9"
+  },
+  "60000": {
+   "recupere_le": "2026-12-21T13:23:55+00:00",
+   "octets": 60417,
+   "sha256": "dbfff556f7d39d7c25086af18a9859e3308ca30ece0dd55fea3ac51a73de548d"
+  },
+  "70000": {
+   "recupere_le": "2026-12-21T13:23:56+00:00",
+   "octets": 66071,
+   "sha256": "1fe9f48c582bc29e4c03e0b8bfb5114ba8d39ea8d691fac84c4c89d1a0b0ed6d"
+  },
+  "80000": {
+   "recupere_le": "2026-12-21T13:23:58+00:00",
+   "octets": 60110,
+   "sha256": "496fcae945d19ddda6efe095b938679d379d272d800a5793eb63cd8e1bd2f62c"
+  },
+  "90000": {
+   "recupere_le": "2026-12-21T13:24:00+00:00",
+   "octets": 60567,
+   "sha256": "73a5e91ef10b386b92684e929ff23f9d00caa526fb74f50df9a88da4638ea454"
+  },
+  "100000": {
+   "recupere_le": "2026-12-21T13:24:02+00:00",
+   "octets": 60448,
+   "sha256": "524b09964d5b0465b3c0a84fa1680f4f23c4d73a9fee51ca066a67e5a7156bc4"
+  },
+  "110000": {
+   "recupere_le": "2026-12-21T13:24:03+00:00",
+   "octets": 60921,
+   "sha256": "5d667a1b834a432f1d6cf76f4a13504f4412b70f01343db01dc74cab40a0b364"
+  },
+  "120000": {
+   "recupere_le": "2026-12-21T13:24:06+00:00",
+   "octets": 60132,
+   "sha256": "569d47efeb28be5f50af11f06afad37126dfe1f37352731561fa6aa51f3f7ea2"
+  }
+ }
+}
