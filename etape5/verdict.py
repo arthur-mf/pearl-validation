@@ -25,10 +25,18 @@ import json
 import pathlib
 import sys
 
-MARQUEURS_PANIC = ("overflow", "out of bounds", "panicked", "unwrap", "assertion",
-                   "attempt to", "capacity", "index out of")
+# Tout panic intercepté par le catch_unwind du FFI est écrit dans error_msg_out avec un préfixe
+# contenant « panic: » : « panic: … » (verify_plain_proof_ffi, v2/plain.rs), « Internal panic: … »
+# (verify.rs, v1.rs), « V4 mining panic: … » (v4/mine.rs). Ce marqueur est exact : les rejets
+# propres (« rejected: routing entry … out of range … ») ne le contiennent pas. Un panic non
+# intercepté tuerait le processus fils et serait détecté comme CRASH par le harnais, pas ici.
+MARQUEURS_PANIC = ("panic:",)
 
-CRITIQUES = ("ACCEPTATION INATTENDUE", "CRASH", "TIMEOUT", "CODE HORS CONTRAT", "ERREUR HARNAIS", "NON EXÉCUTÉ")
+# « PANIC INTERCEPTÉ » fait échouer le verdict (alerte de robustesse : une entrée non trusted ne
+# doit pas atteindre un panic, même intercepté par le catch_unwind du FFI) ; sa sévérité reste
+# moindre qu'une acceptation invalide ou qu'un crash, et le rapport le liste à part.
+CRITIQUES = ("ACCEPTATION INATTENDUE", "CRASH", "TIMEOUT", "CODE HORS CONTRAT", "ERREUR HARNAIS",
+             "NON EXÉCUTÉ", "PANIC INTERCEPTÉ")
 
 
 def est_panic(message: str) -> bool:
