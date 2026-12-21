@@ -212,6 +212,8 @@ def lot_rapide(g: Generateur, certs: list[dict], fx: dict) -> None:
                               entete_texte(muté), f"base={pub_base}", f"base={proof_base}", REJET,
                               f"en-tête : octet {i} du champ {champ} muté par {op}")
         for nbits in (0x00000000, 0x01800000, 0xFFFFFFFF, 0x207FFFFF, 0x03000001, 0x01000001):
+            if nbits == c["ffi"]["nbits"]:
+                continue  # mutation sans effet : ce serait un témoin déguisé, pas une altération
             muté = dict(c["ffi"], nbits=nbits)
             g.ajouter(f"A1-ent-{nom}-nbits-{nbits:08x}", "altération", fz, entete_texte(muté),
                       f"base={pub_base}", f"base={proof_base}", REJET,
@@ -308,7 +310,12 @@ def lot_rapide(g: Generateur, certs: list[dict], fx: dict) -> None:
     # --- A3 : paramètres limites ---
     # nbits_override : valeurs fermes (arithmétique du format compact documentée) et observations.
     CIBLES_OVERRIDE = [
-        (0x00000000, ACCEPTE, "sentinelle documentée : 0 conserve les nBits de l'en-tête"),
+        # Pas de sentinelle 0 dans l'interface C : verify.rs fait nbits_override.unwrap_or(...)
+        # avec Some(0), et le nœud Go passe *nbitsOverride tel quel. 0 est donc une cible
+        # effective (nulle) : rejet attendu. La note de la fiche de l'étape 1 (« la valeur 0
+        # conserve les nBits de l'en-tête ») est contredite par le code Rust et Go.
+        (0x00000000, REJET, "override = 0 pris comme cible effective par le FFI (Some(0), pas de "
+                            "sentinelle dans verify.rs ni dans node/zkpow/verify.go) : cible nulle, rejet"),
         (0x207FFFFF, ACCEPTE, "cible maximale de regtest, plus facile que celle du bloc (E07)"),
         (0x1D00FFFF, ACCEPTE, "cible ≈2^224, très supérieure à celle du bloc ; E07 accepte plus grand"),
         (0x03000001, [1], "cible 1, inatteignable (E07)"),
