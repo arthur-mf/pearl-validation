@@ -39,6 +39,7 @@ Seule la bibliothèque standard est utilisée. Aucune exécution du vérificateu
 import argparse
 import json
 import pathlib
+import random
 import struct
 import sys
 
@@ -415,15 +416,251 @@ def lot_preuve(g: Generateur, certs: list[dict], hauteur: int, quart: int, quart
     print(f"preuve de {nom} : {n} octets, quart {quart}/{quarts} = offsets [{debut}, {fin})")
 
 
+# ---------------------------------------------------------------------------
+# Campagne B : fuzzing déterministe (graine fixée dans attendus.json)
+# ---------------------------------------------------------------------------
+
+MASK64 = 0xFFFFFFFFFFFFFFFF
+
+
+class Prng:
+    """Réplique exacte de prng_next()/prng_remplir() de harnais_a.c (xorshift64*).
+
+    Sert à simuler les specs en Python : filtrer les mutations sans effet (témoins
+    déguisés) et documenter le contenu exact de chaque cas avant exécution.
+    """
+
+    def __init__(self, graine: int):
+        self.etat = graine or 0x9E3779B97F4A7C15
+
+    def next(self) -> int:
+        x = self.etat
+        x = (x ^ (x >> 12)) & MASK64
+        x = (x ^ ((x << 25) & MASK64)) & MASK64
+        x = (x ^ (x >> 27)) & MASK64
+        self.etat = x
+        return (x * 0x2545F4914F6CDD1D) & MASK64
+
+    def remplir(self, n: int) -> bytes:
+        sortie = bytearray()
+        while n >= 8:
+            sortie += self.next().to_bytes(8, "little")
+            n -= 8
+        if n:
+            sortie += self.next().to_bytes(8, "little")[:n]
+        return bytes(sortie)
+
+
+def simuler_ops(original: bytes, ops: list[tuple]) -> bytes:
+    """Applique des ops ((nom, args...)) à un buffer, comme le harnais. Sert au filtrage."""
+    buf = bytearray(original)
+    for op in ops:
+        nom = op[0]
+        if nom == "xor":
+            _, off, val = op
+            buf[off] ^= val
+        elif nom == "set":
+            _, off, val = op
+            buf[off] = val
+        elif nom == "tronque":
+            buf = buf[: op[1]]
+        elif nom == "repete":
+            _, val, n = op
+            buf += bytes([val]) * n
+        elif nom == "ajoute":
+            buf += op[1]
+        elif nom == "ajoutebruit":
+            _, graine, n = op
+            buf += Prng(graine).remplir(n)
+        else:
+            raise ValueError(op)
+    return bytes(buf)
+
+
+def spec_de_ops(base: str, ops: list[tuple]) -> str:
+    """Sérialise des ops Python en spec de harnais (base=... puis ;ops)."""
+    morceaux = [f"base={base}"]
+    for op in ops:
+        nom = op[0]
+        if nom == "xor":
+            morceaux.append(f"xor:{op[1]}:{op[2]:02x}")
+        elif nom == "set":
+            morceaux.append(f"set:{op[1]}:{op[2]:02x}")
+        elif nom == "tronque":
+            morceaux.append(f"tronque:{op[1]}")
+        elif nom == "repete":
+            morceaux.append(f"repete:{op[1]:02x}:{op[2]}")
+        elif nom == "ajoute":
+            morceaux.append(f"ajoute:{op[1].hex()}")
+        elif nom == "ajoutebruit":
+            morceaux.append(f"ajoutebruit:{op[1]:x}:{op[2]}")
+        else:
+            raise ValueError(op)
+    return ";".join(morceaux)
+
+
+def mutation_aleatoire(rng: random.Random, buf: bytes, zone: tuple[int, int] | None = None) -> tuple:
+    """Tire une mutation discrète dans la zone [debut, fin) (tout le buffer si None)."""
+    if len(buf) == 0:
+        # Buffer vide (après une troncature à 0) : seules les ops d'ajout ont un sens,
+        # aucun offset n'est valide.
+        if rng.random() < 0.5:
+            return ("repete", rng.randrange(0, 256), rng.randrange(1, 65))
+        return ("ajoutebruit", rng.getrandbits(64), rng.randrange(1, 65))
+    debut, fin = zone if zone else (0, len(buf))
+    fin = max(debut + 1, min(fin, len(buf)))
+    choix = rng.random()
+    if choix < 0.45:
+        off = rng.randrange(debut, fin)
+        return ("xor", off, rng.randrange(1, 256))
+    if choix < 0.75:
+        off = rng.randrange(debut, fin)
+        return ("set", off, rng.randrange(0, 256))
+    if choix < 0.85:
+        return ("tronque", rng.randrange(0, len(buf) + 1))
+    if choix < 0.95:
+        return ("repete", rng.randrange(0, 256), rng.randrange(1, 65))
+    return ("ajoutebruit", rng.getrandbits(64), rng.randrange(1, 65))
+
+
+def tirer_ops(rng: random.Random, original: bytes, nb_ops: int, zone: tuple[int, int] | None = None):
+    """Tire des mutations séquentiellement sur le buffer courant : chaque opération est
+    valide par construction (offsets bornés par la longueur courante), comme le harnais.
+    Retourne (ops, buffer final)."""
+    buf = bytes(original)
+    ops = []
+    for _ in range(nb_ops):
+        op = mutation_aleatoire(rng, buf, zone)
+        ops.append(op)
+        buf = simuler_ops(buf, [op])
+    return ops, buf
+
+
+def lot_fuzz(g: Generateur, certs: list[dict], fx: dict, kind: str, graine: int, nb: int) -> None:
+    rng = random.Random(graine)
+    for c in certs:
+        c.setdefault("pub_base", g.base(f"{c['nom']}.pub", c["pub"]))
+        c.setdefault("proof_base", g.base(f"{c['nom']}.proof", c["proof"]))
+        c.setdefault("entete", entete_texte(c["ffi"]))
+    plain_base = g.base("plain", fx["plain"])
+    plain_moe_base = g.base("plain_moe", fx["plain_moe"])
+    entete_fixture = entete_texte(corpus.ENTETE_FIXTURE)
+    entete_fixture_moe = entete_texte(corpus.ENTETE_FIXTURE_MOE)
+
+    crees = 0
+    essais = 0
+    while crees < nb:
+        essais += 1
+        if essais > nb * 20:
+            sys.exit("trop de mutations sans effet : générateur à revoir")
+        index = crees
+        if kind == "b1":
+            # Mutation composée d'un certificat valide (ou d'une part).
+            if rng.random() < 0.12:
+                # Part PlainProof.
+                moe = rng.random() < 0.5
+                original = fx["plain_moe"] if moe else fx["plain"]
+                base = plain_moe_base if moe else plain_base
+                ops, final = tirer_ops(rng, original, rng.randrange(1, 7))
+                if final == original:
+                    continue
+                cv = rng.choice([1, 2, 3])
+                g.ajouter(f"B1-{index:05d}-{'plainmoe' if moe else 'plain'}", "fuzz-mutation", "plain",
+                          entete_fixture_moe if moe else entete_fixture, "-",
+                          spec_de_ops(base, ops), REJET,
+                          f"Part mutée par {len(ops)} opération(s) aléatoire(s), cert_version={cv}", arg1=cv)
+            else:
+                c = rng.choice(certs)
+                fz = FUNCTION_ZK[c["version"]]
+                cible_pub = rng.random() < 0.5
+                original = c["pub"] if cible_pub else c["proof"]
+                ops, final = tirer_ops(rng, original, rng.randrange(1, 7))
+                entete = c["entete"]
+                if rng.random() < 0.2:
+                    # En-tête aléatoire en plus.
+                    ffi = dict(c["ffi"])
+                    champ = rng.choice(["version", "timestamp", "nbits"])
+                    ffi[champ] = rng.getrandbits(32)
+                    entete = entete_texte(ffi)
+                if final == original and entete == c["entete"]:
+                    continue
+                spec_pub = spec_de_ops(c["pub_base"], ops) if cible_pub else f"base={c['pub_base']}"
+                spec_proof = spec_de_ops(c["proof_base"], ops) if not cible_pub else f"base={c['proof_base']}"
+                g.ajouter(f"B1-{index:05d}-{c['nom']}", "fuzz-mutation", fz, entete, spec_pub, spec_proof,
+                          REJET, f"Certificat {c['nom']} muté par {len(ops)} opération(s) aléatoire(s) "
+                          f"sur {'public_data' if cible_pub else 'proof blob'}")
+        elif kind == "b2":
+            # Bruit pur : buffers pseudo-aléatoires de tailles variables.
+            type_ = rng.choices(["proof", "pub", "plain", "tout"], weights=[35, 25, 25, 15])[0]
+            g1, g2 = rng.getrandbits(64), rng.getrandbits(64)
+            if type_ == "plain":
+                taille = rng.randrange(0, 65537) if rng.random() < 0.95 else rng.randrange(0, 1048577)
+                cv = rng.choice([1, 2, 3])
+                g.ajouter(f"B2-{index:05d}-plain", "fuzz-bruit", "plain", entete_fixture, "-",
+                          f"bruit:{g1:x}:{taille}", REJET,
+                          f"Part entièrement pseudo-aléatoire de {taille} octets, cert_version={cv}", arg1=cv)
+                crees += 1
+                continue
+            c = rng.choice(certs)
+            fz = FUNCTION_ZK[c["version"]]
+            entete = c["entete"]
+            if rng.random() < 0.2:
+                ffi = {k: (rng.getrandbits(32) if k in ("version", "timestamp", "nbits") else rng.randbytes(32))
+                       for k in ("version", "prev", "merkle", "timestamp", "nbits")}
+                entete = entete_texte(ffi)
+            taille_proof = rng.randrange(0, 2049) if rng.random() < 0.7 else rng.randrange(0, 62001)
+            taille_pub = rng.randrange(0, 4808)
+            if type_ == "proof":
+                spec_pub, spec_proof = f"base={c['pub_base']}", f"bruit:{g1:x}:{taille_proof}"
+            elif type_ == "pub":
+                spec_pub, spec_proof = f"bruit:{g1:x}:{taille_pub}", f"base={c['proof_base']}"
+            else:
+                spec_pub, spec_proof = f"bruit:{g1:x}:{taille_pub}", f"bruit:{g2:x}:{taille_proof}"
+            g.ajouter(f"B2-{index:05d}-{c['nom']}-{type_}", "fuzz-bruit", fz, entete, spec_pub, spec_proof,
+                      REJET, f"Bruit pur sur {c['nom']} (type {type_})")
+        else:  # b3 : ciblé tête de structure
+            if rng.random() < 0.25:
+                original = fx["plain"] if rng.random() < 0.5 else fx["plain_moe"]
+                base = plain_base if original is fx["plain"] else plain_moe_base
+                zone = (0, min(128, len(original)))
+                ops, final = tirer_ops(rng, original, rng.randrange(1, 5), zone)
+                if final == original:
+                    continue
+                cv = rng.choice([1, 2, 3])
+                g.ajouter(f"B3-{index:05d}-plain", "fuzz-cible", "plain", entete_fixture, "-",
+                          spec_de_ops(base, ops), REJET,
+                          f"Mutations concentrées sur la tête de la part (longueurs bincode), cv={cv}", arg1=cv)
+                crees += 1
+                continue
+            c = rng.choice(certs)
+            fz = FUNCTION_ZK[c["version"]]
+            cible_pub = rng.random() < 0.4
+            original = c["pub"] if cible_pub else c["proof"]
+            zone = (0, len(original)) if cible_pub else (0, min(64, len(original)))
+            ops, final = tirer_ops(rng, original, rng.randrange(1, 5), zone)
+            if final == original:
+                continue
+            spec_pub = spec_de_ops(c["pub_base"], ops) if cible_pub else f"base={c['pub_base']}"
+            spec_proof = spec_de_ops(c["proof_base"], ops) if not cible_pub else f"base={c['proof_base']}"
+            g.ajouter(f"B3-{index:05d}-{c['nom']}", "fuzz-cible", fz, c["entete"], spec_pub, spec_proof,
+                      REJET, f"Mutations concentrées sur la tête de {'public_data' if cible_pub else 'proof blob'} "
+                      f"de {c['nom']} (paramètres de stage, longueurs)")
+        crees += 1
+    print(f"lot {kind} : graine 0x{graine:x}, {crees} cas retenus ({essais} tirages)")
+
+
 def main() -> None:
     analyseur = argparse.ArgumentParser(description=__doc__.splitlines()[0])
     analyseur.add_argument("pearl", type=pathlib.Path)
     analyseur.add_argument("blocs", type=pathlib.Path)
     analyseur.add_argument("travail", type=pathlib.Path)
-    analyseur.add_argument("lot", choices=["rapide", "preuve"])
+    analyseur.add_argument("lot", choices=["rapide", "preuve", "b1", "b2", "b3"])
     analyseur.add_argument("--hauteur", type=int, default=100000)
     analyseur.add_argument("--quart", type=int, default=1)
     analyseur.add_argument("--quarts", type=int, default=4)
+    analyseur.add_argument("--graine", type=lambda x: int(x, 0), default=0xC0FFEE,
+                           help="graine du fuzzing (décimale ou 0x…)")
+    analyseur.add_argument("--nb", type=int, default=6000, help="nombre de cas de fuzzing")
     args = analyseur.parse_args()
     args.travail.mkdir(parents=True, exist_ok=True)
 
@@ -432,9 +669,12 @@ def main() -> None:
     if args.lot == "rapide":
         lot_rapide(g, certs, fx)
         g.ecrire("rapide")
-    else:
+    elif args.lot == "preuve":
         lot_preuve(g, certs, args.hauteur, args.quart, args.quarts)
         g.ecrire(f"preuve{args.hauteur}q{args.quart}")
+    else:
+        lot_fuzz(g, certs, fx, args.lot, args.graine, args.nb)
+        g.ecrire(f"{args.lot}-0x{args.graine:x}")
 
 
 if __name__ == "__main__":

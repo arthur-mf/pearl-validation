@@ -1,17 +1,17 @@
 /*
- * Harnais de la campagne A (étape 5) : appelle l'interface C officielle du vérificateur
+ * Harnais des campagnes A et B (étape 5) : appelle l'interface C officielle du vérificateur
  * (libzk_pow_ffi.a, en-tête zk_pow_ffi.h généré par cbindgen) sur des certificats mutés.
  *
- * Différences avec etape3/harnais.c :
- *   - les données publiques et les preuves sont décrites par une spec « base=<fichier> » suivie
- *     d'opérations de mutation (xor, set, tronque, ajoute), appliquées en mémoire : aucun fichier
- *     par mutation n'est matérialisé ;
+ *   - les données publiques et les preuves sont décrites par une spec d'opérations appliquées
+ *     en mémoire : aucun fichier par mutation n'est matérialisé ;
+ *   - les fichiers de base sont préchargés une seule fois en mémoire au démarrage (ils sont
+ *     copiés pour chaque cas) : aucune relecture disque pendant la campagne ;
  *   - sous Unix, chaque cas s'exécute dans un processus fils (fork) : un crash ou un abort du
- *     vérificateur est enregistré comme tel et la campagne continue avec le cas suivant.
- *     Sous Windows (pas de fork), les cas s'enchaînent dans le processus principal et un crash
- *     interrompt la campagne : la détection de crash est propre à Linux.
+ *     vérificateur est enregistré comme tel et la campagne continue. Un timeout optionnel par
+ *     cas (alarm) est enregistré comme TIMEOUT : il borne les cas pathologiquement lents.
+ *     Sous Windows (pas de fork), les cas s'enchaînent sans isolation ni timeout.
  *
- * Usage : harnais_a <cas.tsv> <observe.tsv>
+ * Usage : harnais_a <cas.tsv> <observe.tsv> [timeout_s]
  * Les chemins des fichiers de base sont relatifs au répertoire courant.
  *
  * Colonnes de cas.tsv (séparées par des tabulations) :
@@ -19,15 +19,21 @@
  *   fonction : zk1, zk2, zk3, zk2n, zk3n (arg1 = nbits_override), plain (arg1 = cert_version,
  *              arg2 = nbits_override), rang (arg1 = nbits)
  *   en-tête  : « nul » ou version:prev_hex:merkle_hex:timestamp:nbits
- *   spec     : « - » (absent) ou « base=<fichier> » puis des opérations séparées par « ; » :
- *                xor:<offset>:<hh>   octet[offset] ^= 0xhh
- *                set:<offset>:<hh>   octet[offset] = 0xhh
- *                tronque:<n>         longueur tronquée à n octets
- *                ajoute:<hex>        concatène les octets hex à la fin
- *                repete:<hh>:<n>     concatène n octets de valeur 0xhh
+ *   spec     : une opération de création puis des transformations, séparées par « ; » :
+ *                base=<fichier>          charge le fichier préchargé (copie en mémoire)
+ *                bruit:<graine>:<n>      crée n octets pseudo-aléatoires (xorshift64*)
+ *                xor:<offset>:<hh>       octet[offset] ^= 0xhh
+ *                set:<offset>:<hh>       octet[offset] = 0xhh
+ *                tronque:<n>             longueur tronquée à n octets
+ *                ajoute:<hex>            concatène les octets hex à la fin
+ *                repete:<hh>:<n>         concatène n octets de valeur 0xhh
+ *                ajoutebruit:<graine>:<n> concatène n octets pseudo-aléatoires
+ *              « - » signifie absent. Le PRNG est xorshift64* documenté dans prng_next() ;
+ *              chaque opération bruit re-sème avec sa propre graine : le résultat ne dépend
+ *              que de la spec, pas de l'ordre d'exécution.
  *
- * Sortie : id, code de retour (ou CRASH <signal>, ou ERREUR pour une erreur du harnais),
- * durée en millisecondes, message d'erreur écrit par la bibliothèque.
+ * Sortie : id, code de retour (ou CRASH <signal>, TIMEOUT <signal>, ERREUR pour une erreur du
+ * harnais), durée en millisecondes, message d'erreur écrit par la bibliothèque.
  * Le harnais ne juge rien : la comparaison aux attendus est faite par verdict.py.
  */
 #define _POSIX_C_SOURCE 200809L
@@ -38,6 +44,7 @@
 #include <time.h>
 #ifndef _WIN32
 #include <unistd.h>
+#include <signal.h>
 #include <sys/types.h>
 #include <sys/wait.h>
 #endif
@@ -76,7 +83,7 @@ static void echec(const char *quoi, const char *detail) {
     exit(3);
 }
 
-/* Lit un fichier entier. */
+/* Lit un fichier entier (utilisé une seule fois par base, au préchargement). */
 static unsigned char *lire(const char *chemin, size_t *len) {
     FILE *f = fopen(chemin, "rb");
     if (!f) echec("fichier introuvable", chemin);
@@ -130,25 +137,84 @@ static unsigned long octet_hex(const char *texte) {
     return v;
 }
 
-/* "nul" → NULL ; sinon version:prev:merkle:timestamp:nbits. */
-static IncompleteBlockHeader *entete(char *texte, IncompleteBlockHeader *h) {
-    if (strcmp(texte, "nul") == 0) return NULL;
-    char *champs[5];
-    char *reste = texte;
-    for (int i = 0; i < 5; i++) {
-        champs[i] = jeton(&reste, ':');
-        if (!champs[i]) echec("en-tête incomplet", texte);
-    }
-    memset(h, 0, sizeof *h);
-    h->version = (uint32_t)nombre(champs[0], "version");
-    hex(champs[1], h->prev_block, sizeof h->prev_block);
-    hex(champs[2], h->merkle_root, sizeof h->merkle_root);
-    h->timestamp = (uint32_t)nombre(champs[3], "timestamp");
-    h->nbits = (uint32_t)nombre(champs[4], "nbits");
-    return h;
+/* ---------------------------------------------------------------------------
+ * Bases préchargées : chaque fichier de base est lu une seule fois au démarrage.
+ * ------------------------------------------------------------------------- */
+
+struct base {
+    char *chemin;
+    unsigned char *data;
+    size_t len;
+};
+
+static struct base *bases = NULL;
+static size_t nb_bases = 0, cap_bases = 0;
+
+static struct base *trouver_base(const char *chemin) {
+    for (size_t i = 0; i < nb_bases; i++)
+        if (strcmp(bases[i].chemin, chemin) == 0) return &bases[i];
+    return NULL;
 }
 
-/* Charge la base puis applique les opérations de mutation, en mémoire. */
+static void charger_base(const char *chemin) {
+    if (trouver_base(chemin)) return;
+    if (nb_bases == cap_bases) {
+        cap_bases = cap_bases ? cap_bases * 2 : 64;
+        bases = realloc(bases, cap_bases * sizeof *bases);
+        if (!bases) echec("mémoire", "table des bases");
+    }
+    struct base *b = &bases[nb_bases++];
+    b->chemin = strdup(chemin);
+    if (!b->chemin) echec("mémoire", chemin);
+    b->data = lire(chemin, &b->len);
+}
+
+/* ---------------------------------------------------------------------------
+ * PRNG déterministe : xorshift64* (Vigna). Chaque opération bruit re-sème avec
+ * sa graine, inscrite dans la spec : le contenu produit est reproductible.
+ * ------------------------------------------------------------------------- */
+
+static uint64_t prng_etat;
+
+static void prng_seed(uint64_t graine) {
+    prng_etat = graine ? graine : 0x9E3779B97F4A7C15ULL;
+}
+
+static uint64_t prng_next(void) {
+    uint64_t x = prng_etat;
+    x ^= x >> 12;
+    x ^= x << 25;
+    x ^= x >> 27;
+    prng_etat = x;
+    return x * 0x2545F4914F6CDD1DULL;
+}
+
+static void prng_remplir(unsigned char *dst, size_t n, uint64_t graine) {
+    prng_seed(graine);
+    while (n >= 8) {
+        uint64_t v = prng_next();
+        memcpy(dst, &v, 8);
+        dst += 8;
+        n -= 8;
+    }
+    if (n) {
+        uint64_t v = prng_next();
+        memcpy(dst, &v, n);
+    }
+}
+
+/* ---------------------------------------------------------------------------
+ * Specs : création (base= ou bruit:) puis transformations.
+ * ------------------------------------------------------------------------- */
+
+static uint64_t graine_hex(const char *texte) {
+    char *fin = NULL;
+    unsigned long long v = strtoull(texte, &fin, 16);
+    if (!fin || *fin != '\0') echec("graine invalide", texte);
+    return (uint64_t)v;
+}
+
+/* Charge la création puis applique les opérations, en mémoire. */
 static unsigned char *charger_spec(char *spec, size_t *len) {
     if (strcmp(spec, "-") == 0) {
         *len = 0;
@@ -156,8 +222,27 @@ static unsigned char *charger_spec(char *spec, size_t *len) {
     }
     char *reste = spec;
     char *premier = jeton(&reste, ';');
-    if (strncmp(premier, "base=", 5) != 0) echec("spec invalide (base= attendu)", spec);
-    unsigned char *data = lire(premier + 5, len);
+    unsigned char *data = NULL;
+    *len = 0;
+    if (strncmp(premier, "base=", 5) == 0) {
+        struct base *b = trouver_base(premier + 5);
+        if (!b) echec("base non préchargée", premier + 5);
+        data = malloc(b->len + 1);
+        if (!data) echec("mémoire", premier + 5);
+        memcpy(data, b->data, b->len);
+        *len = b->len;
+    } else if (strncmp(premier, "bruit:", 6) == 0) {
+        char *args = (char *)premier + 6;
+        char *s_graine = jeton(&args, ':');
+        char *s_n = jeton(&args, ':');
+        if (!s_graine || !s_n || jeton(&args, ':') != NULL) echec("bruit incomplet", premier);
+        *len = (size_t)nombre(s_n, "taille de bruit");
+        data = malloc(*len + 1);
+        if (!data) echec("mémoire", premier);
+        prng_remplir(data, *len, graine_hex(s_graine));
+    } else {
+        echec("spec invalide (base= ou bruit: attendu)", spec);
+    }
     char *op;
     while ((op = jeton(&reste, ';')) != NULL) {
         char *args = op;
@@ -203,11 +288,68 @@ static unsigned char *charger_spec(char *spec, size_t *len) {
                 data[*len + i] = (unsigned char)octet;
             }
             *len += n_ajout;
+        } else if (strcmp(nom, "ajoutebruit") == 0) {
+            char *s_graine = jeton(&args, ':');
+            char *s_n = jeton(&args, ':');
+            if (!s_graine || !s_n || jeton(&args, ':') != NULL) echec("ajout de bruit incomplet", op);
+            size_t n = (size_t)nombre(s_n, "nombre");
+            unsigned char *p = realloc(data, *len + n + 1);
+            if (!p) echec("mémoire", op);
+            data = p;
+            prng_remplir(data + *len, n, graine_hex(s_graine));
+            *len += n;
         } else {
             echec("opération inconnue", op);
         }
     }
     return data;
+}
+
+/* Première passe sur le TSV : repère et précharge tous les fichiers de base. */
+static void precharger(const char *chemin_tsv) {
+    FILE *f = fopen(chemin_tsv, "r");
+    if (!f) echec("ouverture", chemin_tsv);
+    static char ligne[1 << 16];
+    while (fgets(ligne, sizeof ligne, f)) {
+        ligne[strcspn(ligne, "\r\n")] = '\0';
+        if (ligne[0] == '\0') continue;
+        char *copie = strdup(ligne);
+        if (!copie) echec("mémoire", "prechargement");
+        char *reste = copie;
+        char *champs[7] = {0};
+        for (int i = 0; i < 7; i++) {
+            champs[i] = jeton(&reste, '\t');
+            if (!champs[i]) break;
+        }
+        for (int i = 3; i <= 4 && champs[i]; i++) {
+            if (strncmp(champs[i], "base=", 5) == 0) {
+                char *fin = strchr(champs[i], ';');
+                if (fin) *fin = '\0';
+                charger_base(champs[i] + 5);
+            }
+        }
+        free(copie);
+    }
+    fclose(f);
+    fprintf(stderr, "%zu fichiers de base préchargés\n", nb_bases);
+}
+
+/* "nul" → NULL ; sinon version:prev:merkle:timestamp:nbits. */
+static IncompleteBlockHeader *entete(char *texte, IncompleteBlockHeader *h) {
+    if (strcmp(texte, "nul") == 0) return NULL;
+    char *champs[5];
+    char *reste = texte;
+    for (int i = 0; i < 5; i++) {
+        champs[i] = jeton(&reste, ':');
+        if (!champs[i]) echec("en-tête incomplet", texte);
+    }
+    memset(h, 0, sizeof *h);
+    h->version = (uint32_t)nombre(champs[0], "version");
+    hex(champs[1], h->prev_block, sizeof h->prev_block);
+    hex(champs[2], h->merkle_root, sizeof h->merkle_root);
+    h->timestamp = (uint32_t)nombre(champs[3], "timestamp");
+    h->nbits = (uint32_t)nombre(champs[4], "nbits");
+    return h;
 }
 
 static double maintenant_ms(void) {
@@ -263,10 +405,15 @@ static void executer(const char *id, char *fonction, char *texte_entete, char *s
 }
 
 int main(int argc, char **argv) {
-    if (argc != 3) {
-        fprintf(stderr, "usage : %s <cas.tsv> <observe.tsv>\n", argv[0]);
+    if (argc < 3 || argc > 4) {
+        fprintf(stderr, "usage : %s <cas.tsv> <observe.tsv> [timeout_s]\n", argv[0]);
         return 3;
     }
+    unsigned timeout_s = argc == 4 ? (unsigned)nombre(argv[3], "timeout") : 0;
+#ifdef _WIN32
+    (void)timeout_s;  /* pas de fork ni d'alarm sous Windows */
+#endif
+    precharger(argv[1]);
     FILE *cas = fopen(argv[1], "r");
     if (!cas) echec("ouverture", argv[1]);
     FILE *obs = fopen(argv[2], "w");
@@ -274,7 +421,7 @@ int main(int argc, char **argv) {
     fprintf(obs, "id\tcode\tduree_ms\tmessage\n");
 
     static char ligne[1 << 16];
-    int nombre_cas = 0, crashes = 0, erreurs = 0;
+    int nombre_cas = 0, crashes = 0, timeouts = 0, erreurs = 0;
     while (fgets(ligne, sizeof ligne, cas)) {
         if (!strchr(ligne, '\n') && !feof(cas)) echec("ligne trop longue", ligne);
         ligne[strcspn(ligne, "\r\n")] = '\0';
@@ -300,6 +447,7 @@ int main(int argc, char **argv) {
             /* Fils : exécute le cas et transmet le résultat au parent. */
             close(fds[0]);
             fd_resultat = fds[1];
+            if (timeout_s > 0) alarm(timeout_s);
             executer(id, champs[1], champs[2], champs[3], champs[4], arg1, arg2, &r);
             transmettre(&r);
             _exit(0);
@@ -314,7 +462,10 @@ int main(int argc, char **argv) {
             memset(&r, 0, sizeof r);
             if (WIFSIGNALED(status)) {
                 r.signal = WTERMSIG(status);
-                snprintf(r.message, sizeof r.message, "processus tué par le signal %d", r.signal);
+                if (r.signal == SIGALRM)
+                    snprintf(r.message, sizeof r.message, "dépassement du timeout de %u s", timeout_s);
+                else
+                    snprintf(r.message, sizeof r.message, "processus tué par le signal %d", r.signal);
             } else {
                 r.code = -1;
                 snprintf(r.message, sizeof r.message, "fils terminé sans résultat (code %d)",
@@ -330,6 +481,12 @@ int main(int argc, char **argv) {
         for (char *c = r.message; *c; c++)
             if (*c == '\t' || *c == '\n' || *c == '\r') *c = ' ';
 
+#ifndef _WIN32
+        if (r.signal == SIGALRM) {
+            fprintf(obs, "%s\tTIMEOUT\t%d\t%s\n", id, r.signal, r.message);
+            timeouts++;
+        } else
+#endif
         if (r.signal != 0) {
             fprintf(obs, "%s\tCRASH\t%d\t%s\n", id, r.signal, r.message);
             crashes++;
@@ -339,13 +496,14 @@ int main(int argc, char **argv) {
         } else {
             fprintf(obs, "%s\t%d\t%.1f\t%s\n", id, r.code, r.duree_ms, r.message);
         }
-        fflush(obs);
-        if (nombre_cas % 1000 == 0)
+        if (nombre_cas % 256 == 0) fflush(obs);
+        if (nombre_cas % 2000 == 0)
             printf("%d cas… (dernier : %s)\n", nombre_cas, id);
         nombre_cas++;
     }
     fclose(cas);
     fclose(obs);
-    printf("%d cas exécutés, %d crashs, %d erreurs du harnais\n", nombre_cas, crashes, erreurs);
-    return (crashes || erreurs) ? 1 : 0;
+    printf("%d cas exécutés, %d crashs, %d timeouts, %d erreurs du harnais\n",
+           nombre_cas, crashes, timeouts, erreurs);
+    return (crashes || timeouts || erreurs) ? 1 : 0;
 }

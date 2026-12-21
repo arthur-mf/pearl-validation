@@ -1,0 +1,214 @@
+# Étape 5, campagne B du plan de validation du vérificateur Rust de Pearl : fuzzing déterministe.
+#
+# Complète la campagne A (altérations systématiques) par des entrées pseudo-aléatoires à graine
+# fixée, reproductibles : les attendus (rejet, codes 0/1/2, pas de crash) sont fixés par
+# etape5/generer_cas.py avant toute exécution, et chaque graine est consignée dans attendus.json.
+#
+# Lots :
+#   b1a, b1b  mutations composées (1 à 6 opérations) de certificats valides et de parts ;
+#   b2        bruit pur : buffers pseudo-aléatoires de tailles variables (proof blob, public_data,
+#             parts), en-têtes parfois aléatoires ;
+#   b3        mutations concentrées sur la tête des structures (paramètres de stage du proof blob,
+#             longueurs bincode des parts) pour atteindre les couches profondes de parsing.
+#
+# Différences avec la campagne A, pour réduire la durée d'exécution :
+#   - les cas sont générés une seule fois (job `cas`) et le vérificateur est compilé une seule
+#     fois par configuration (job `build`) : les jobs `fuzz` se contentent de télécharger les
+#     artefacts, sans toolchain Rust ni checkout de Pearl ;
+#   - harnais_a précharge les fichiers de base une seule fois (plus de relecture disque par cas) ;
+#   - chaque cas est borné par un timeout de 10 s (alarm dans le fils) : un cas pathologiquement
+#     lent est enregistré TIMEOUT sans bloquer la campagne. C'est aussi la détection des dénis
+#     de service algorithmiques.
+#
+# Le PRNG du bruit est xorshift64* (documenté dans harnais_a.c, répliqué à l'identique dans
+# generer_cas.py) : chaque opération bruit re-sème avec sa graine inscrite dans la spec.
+
+name: Etape 5 - campagne B
+
+on:
+  workflow_dispatch:
+    inputs:
+      pearl_ref:
+        description: Commit Pearl à tester
+        required: true
+        default: 18ef9a0f796bba988ff2ce7220854aa8ae09af6f
+      nb:
+        description: Nombre de cas par lot de fuzzing
+        required: true
+        default: "6000"
+
+permissions:
+  contents: read
+
+env:
+  PEARL_REPO: pearl-research-labs/pearl
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  cas:
+    name: Génération des cas (graines fixées)
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - name: Génération des quatre lots
+        run: |
+          set -e
+          for spec in "b1a b1 0xb1a" "b1b b1 0xb1b" "b2 b2 0xb2" "b3 b3 0xb3"; do
+            set -- $spec
+            python3 outils/etape5/generer_cas.py pearl outils/etape3/blocs "cas/$1" "$2" --graine "$3" --nb "${{ inputs.nb }}"
+          done
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: cas-campagneB
+          path: cas
+
+  build:
+    name: Build ${{ matrix.config }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 40
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [C1, C2]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+      - name: Paramètres de configuration
+        run: |
+          if [ "${{ matrix.config }}" = C1 ]; then
+            echo "RUSTFLAGS=-Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0" >> "$GITHUB_ENV"
+            echo "CACHE_CMD=cargo run --release --bin build_cache" >> "$GITHUB_ENV"
+          else
+            echo "RUSTFLAGS=" >> "$GITHUB_ENV"
+            echo "CACHE_CMD=cargo run --release --no-default-features --bin build_cache src/v4/api/v4_cache.bin src/v2/circuit/v2_cache.bin src/v1/v1_cache.bin" >> "$GITHUB_ENV"
+          fi
+      - name: Cache des circuits
+        run: cd pearl/zk-pow && $CACHE_CMD
+      - name: zk_pow_ffi
+        run: cd pearl/zk-pow/bindings/go && cargo build --release
+      - name: Compilation du harnais
+        run: |
+          mkdir -p archive
+          gcc -O2 -std=c11 -Wall -Wextra -I pearl/zk-pow/bindings/go -o archive/harnais_a \
+            outils/etape5/harnais_a.c pearl/zk-pow/bindings/go/target/release/libzk_pow_ffi.a \
+            -ldl -lpthread -lm -lgcc_s
+          cp pearl/zk-pow/bindings/go/target/release/libzk_pow_ffi.a archive/
+          cp pearl/zk-pow/bindings/go/zk_pow_ffi.h archive/
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: build-${{ matrix.config }}
+          path: archive
+
+  fuzz:
+    name: ${{ matrix.lot }} · ${{ matrix.config }}
+    needs: [cas, build]
+    runs-on: ubuntu-latest
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        config: [C1, C2]
+        lot: [b1a, b1b, b2, b3]
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: build-${{ matrix.config }}
+          path: build
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: cas-campagneB
+          path: cas
+      - name: Exécution du lot (timeout 10 s par cas)
+        continue-on-error: true
+        run: |
+          mkdir -p journaux
+          cd "cas/${{ matrix.lot }}"
+          set +e
+          "$GITHUB_WORKSPACE/build/harnais_a" cas.tsv observe.tsv 10 > "$GITHUB_WORKSPACE/journaux/05-harnais.log" 2>&1
+          code=$?
+          set -e
+          echo "code harnais=$code"
+          tail -3 "$GITHUB_WORKSPACE/journaux/05-harnais.log"
+      - name: Verdict
+        if: always()
+        continue-on-error: true
+        run: |
+          python3 outils/etape5/verdict.py cas "cas/${{ matrix.lot }}/attendus.json" \
+            "cas/${{ matrix.lot }}/observe.tsv" journaux/rapport.md journaux/rapport.json || true
+          cp "cas/${{ matrix.lot }}/observe.tsv" "cas/${{ matrix.lot }}/attendus.json" journaux/ 2>/dev/null || true
+          cat journaux/rapport.md >> "$GITHUB_STEP_SUMMARY" 2>/dev/null || true
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-etape5B-${{ matrix.config }}-${{ matrix.lot }}
+          path: journaux
+      - name: Verdict final
+        if: always()
+        run: |
+          python3 - journaux <<'EOF'
+          import json, pathlib, sys
+          logs = pathlib.Path(sys.argv[1])
+          rapport = logs / "rapport.json"
+          if not rapport.exists():
+            print("Aucun rapport produit"); sys.exit(1)
+          data = json.loads(rapport.read_text(encoding="utf-8"))
+          print("Comptes :", data["comptes"])
+          print("Alertes :", len(data["alertes"]), "· paniques :", len(data["paniques"]),
+                "· écarts :", len(data["ecarts"]))
+          sys.exit(1 if data["alertes"] else 0)
+          EOF
+
+  synthese:
+    name: Synthèse de la campagne B
+    needs: [fuzz]
+    if: always()
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: journaux-etape5B-*
+          path: artefacts
+      - name: Synthèse
+        continue-on-error: true
+        run: |
+          python3 outils/etape5/verdict.py synthese artefacts synthese.md
+          echo "SYNTHESE_CODE=$?" >> "$GITHUB_ENV"
+          cat synthese.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: synthese-etape5-campagneB
+          path: synthese.md
+      - name: Verdict final
+        if: always()
+        run: exit "${SYNTHESE_CODE:-1}"

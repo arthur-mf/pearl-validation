@@ -72,6 +72,21 @@ dépassement d'entier ou un comportement dépendant des assertions.
   code hors contrat et cas non exécuté sont des alertes critiques ; les messages évoquant un panic
   Rust intercepté par le FFI et les écarts de code sont rapportés sans faire échouer le job.
 
+## Étape 5 : campagne B — fuzzing déterministe
+
+Le workflow [`etape5-campagneB.yml`](.github/workflows/etape5-campagneB.yml) complète la campagne
+A par des entrées pseudo-aléatoires à **graine fixée** (consignée dans `attendus.json`, PRNG
+xorshift64* répliqué à l'identique dans le générateur Python et le harnais C) : mutations composées
+de certificats valides (`b1a`, `b1b`), bruit pur de tailles variables (`b2`), mutations concentrées
+sur la tête des structures (`b3`). Attendus : rejet, codes 0/1/2, pas de crash ; chaque cas est
+borné par un **timeout de 10 s** (détection des dénis de service algorithmiques, enregistré
+TIMEOUT). Les mutations sans effet sont filtrées par simulation Python avant génération.
+
+Pour réduire la durée par rapport à la campagne A : les cas sont générés une seule fois (job
+`cas`), le vérificateur est compilé une seule fois par configuration (job `build`, artefact avec
+bibliothèque et harnais), et les jobs `fuzz` se contentent de télécharger ces artefacts. Le harnais
+précharge les fichiers de base une seule fois en mémoire.
+
 ## Scripts
 
 - `scripts/etape.sh` exécute une commande, journalise sa sortie et enregistre son code de retour.

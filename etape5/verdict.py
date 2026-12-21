@@ -28,7 +28,7 @@ import sys
 MARQUEURS_PANIC = ("overflow", "out of bounds", "panicked", "unwrap", "assertion",
                    "attempt to", "capacity", "index out of")
 
-CRITIQUES = ("ACCEPTATION INATTENDUE", "CRASH", "CODE HORS CONTRAT", "ERREUR HARNAIS", "NON EXÉCUTÉ")
+CRITIQUES = ("ACCEPTATION INATTENDUE", "CRASH", "TIMEOUT", "CODE HORS CONTRAT", "ERREUR HARNAIS", "NON EXÉCUTÉ")
 
 
 def est_panic(message: str) -> bool:
@@ -51,6 +51,8 @@ def analyser_cas(attendus: dict, observations: dict) -> dict:
                   "message": message, "description": cas["description"]}
         if code == "CRASH":
             entree["statut"] = "CRASH"
+        elif code == "TIMEOUT":
+            entree["statut"] = "TIMEOUT"
         elif code == "ERREUR":
             entree["statut"] = "ERREUR HARNAIS"
         elif attendu is None:
