@@ -1,0 +1,363 @@
+# Étape 2 du plan de validation du vérificateur Rust de Pearl : état initial reproductible.
+#
+# Rejoue les suites de tests officielles du dépôt pearl-research-labs/pearl à un commit fixé,
+# sur deux machines propres (copies a et b), puis compare leurs résultats fonctionnels.
+# Commandes reprises de .github/workflows/rust_ci.yml, plonky2_ci.yml et Taskfile.yml du dépôt officiel.
+# Écart volontaire : aucun cache de compilation ni de dépendances, pour partir d'un environnement propre.
+
+name: Etape 2 - etat initial reproductible
+
+on:
+  workflow_dispatch:
+    inputs:
+      pearl_ref:
+        description: Commit Pearl à valider
+        required: true
+        default: 18ef9a0f796bba988ff2ce7220854aa8ae09af6f
+
+permissions:
+  contents: read
+
+env:
+  PEARL_REPO: pearl-research-labs/pearl
+  CI_RUSTFLAGS: -Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  # Job « zk-pow Complete Test Suite » de rust_ci.yml : configuration C1.
+  zk-pow:
+    name: zk-pow (copie ${{ matrix.copie }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        copie: [a, b]
+    env:
+      RUSTFLAGS: -Copt-level=3 -Cdebug-assertions -Coverflow-checks=y -Cdebuginfo=0
+      LOGS: ${{ github.workspace }}/journaux
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      ZK: ${{ github.workspace }}/pearl/zk-pow
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Environnement avant
+        run: bash outils/scripts/environnement.sh avant pearl
+
+      - name: 01 cargo fmt --all --check
+        continue-on-error: true
+        run: $E 01-fmt "$ZK" cargo fmt --all --check
+      - name: 02 cargo clippy
+        continue-on-error: true
+        run: $E 02-clippy "$ZK" cargo clippy --all-targets -- -D warnings
+      - name: 03 cargo build --release
+        continue-on-error: true
+        run: $E 03-build "$ZK" cargo build --release
+      - name: 04 build_cache
+        continue-on-error: true
+        run: $E 04-build-cache "$ZK" cargo run --release --bin build_cache src/v4/api/v4_cache.bin src/v2/circuit/v2_cache.bin src/v1/v1_cache.bin
+      - name: 05 cargo build --release --features embedded_cache
+        continue-on-error: true
+        run: $E 05-build-embedded "$ZK" cargo build --release --features embedded_cache
+      - name: 06 cargo test --release --features embedded_cache
+        continue-on-error: true
+        run: $E 06-test "$ZK" cargo test --release --features embedded_cache -- --test-threads=1
+      - name: 07 layout-macro
+        continue-on-error: true
+        run: $E 07-layout-macro "$ZK/src/v1/layout_macro" cargo test --release
+      - name: 08 prove_verify invalid
+        continue-on-error: true
+        run: $E 08-prove-verify-invalid "$ZK" cargo run --release --bin prove_verify -- invalid
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: Résultats
+        if: always()
+        run: python3 outils/scripts/resultats.py "$LOGS" zk-pow ${{ matrix.copie }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-zk-pow-${{ matrix.copie }}
+          path: journaux
+      - name: Verdict
+        run: |
+          python3 - "$LOGS" <<'EOF'
+          import json, pathlib, sys
+          echecs = [json.loads(p.read_text())["etape"] for p in pathlib.Path(sys.argv[1]).glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          sys.exit(1 if echecs else 0)
+          EOF
+
+  # Job « Go FFI, pearl-blake3, and Python Tests » de rust_ci.yml.
+  outils:
+    name: FFI, BLAKE3 et Python (copie ${{ matrix.copie }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        copie: [a, b]
+    env:
+      LOGS: ${{ github.workspace }}/journaux
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      P: ${{ github.workspace }}/pearl
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          submodules: recursive
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Environnement avant
+        run: bash outils/scripts/environnement.sh avant pearl
+
+      - name: 01 pearl-blake3 fmt
+        continue-on-error: true
+        run: $E 01-blake3-fmt "$P/pearl-blake3" cargo fmt --all --check
+      - name: 02 pearl-blake3 clippy
+        continue-on-error: true
+        run: $E 02-blake3-clippy "$P/pearl-blake3" cargo clippy --all-targets -- -D warnings
+      - name: 03 pearl-blake3 test
+        continue-on-error: true
+        run: $E 03-blake3-test "$P/pearl-blake3" cargo test
+      - name: 04 build_cache pour la FFI
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ${{ env.CI_RUSTFLAGS }}
+        run: $E 04-ffi-build-cache "$P/zk-pow" cargo run --release --bin build_cache
+      - name: 05 zk_pow_ffi build
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ${{ env.CI_RUSTFLAGS }}
+        run: $E 05-ffi-build "$P/zk-pow/bindings/go" cargo build --release
+      - name: 06 zk_pow_ffi test
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ${{ env.CI_RUSTFLAGS }}
+        run: $E 06-ffi-test "$P/zk-pow/bindings/go" cargo test --release
+      - uses: astral-sh/setup-uv@08807647e7069bb48b6ef5acd8ec9567f424441b # v8.1.0
+        with:
+          enable-cache: false
+      - name: 07 uv sync py-pearl-mining
+        continue-on-error: true
+        run: $E 07-py-sync "$P" uv sync --package py-pearl-mining --no-editable
+      - name: 08 pytest py-pearl-mining
+        continue-on-error: true
+        run: $E 08-py-test "$P" uv run pytest py-pearl-mining/tests/ --junitxml="$LOGS/pytest.xml"
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: Résultats
+        if: always()
+        run: python3 outils/scripts/resultats.py "$LOGS" outils ${{ matrix.copie }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-outils-${{ matrix.copie }}
+          path: journaux
+      - name: Verdict
+        run: |
+          python3 - "$LOGS" <<'EOF'
+          import json, pathlib, sys
+          echecs = [json.loads(p.read_text())["etape"] for p in pathlib.Path(sys.argv[1]).glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          sys.exit(1 if echecs else 0)
+          EOF
+
+  # Job « Plonky2 Test Suite » de plonky2_ci.yml.
+  plonky2:
+    name: Plonky2 (copie ${{ matrix.copie }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        copie: [a, b]
+    env:
+      LOGS: ${{ github.workspace }}/journaux
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      PK: ${{ github.workspace }}/pearl/plonky2
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt, clippy
+      - name: Environnement avant
+        run: bash outils/scripts/environnement.sh avant pearl
+
+      - name: 01 cargo fmt
+        continue-on-error: true
+        run: $E 01-fmt "$PK" cargo fmt --all --check
+      - name: 02 cargo clippy
+        continue-on-error: true
+        run: $E 02-clippy "$PK" cargo clippy --release --all-features --all-targets -- -D warnings -A incomplete-features
+      - name: 03 cargo test --release --workspace
+        continue-on-error: true
+        env:
+          RUSTFLAGS: ${{ env.CI_RUSTFLAGS }}
+        run: $E 03-test-workspace "$PK" cargo test --release --workspace
+      - name: 04 test plonky2
+        continue-on-error: true
+        run: $E 04-test-plonky2 "$PK" cargo test --release --manifest-path plonky2/Cargo.toml
+      - name: 05 test starky
+        continue-on-error: true
+        run: $E 05-test-starky "$PK" cargo test --release --manifest-path starky/Cargo.toml
+      - name: 06 test field
+        continue-on-error: true
+        run: $E 06-test-field "$PK" cargo test --release --manifest-path field/Cargo.toml
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: Résultats
+        if: always()
+        run: python3 outils/scripts/resultats.py "$LOGS" plonky2 ${{ matrix.copie }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-plonky2-${{ matrix.copie }}
+          path: journaux
+      - name: Verdict
+        run: |
+          python3 - "$LOGS" <<'EOF'
+          import json, pathlib, sys
+          echecs = [json.loads(p.read_text())["etape"] for p in pathlib.Path(sys.argv[1]).glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          sys.exit(1 if echecs else 0)
+          EOF
+
+  # Tests Go du paquet node/zkpow, qui appellent le vérificateur par l'interface C.
+  # Compilation de la bibliothèque comme Taskfile.yml (build:zk-cache, build:zk-gobind) :
+  # configuration C2, sans les RUSTFLAGS de la CI. Commande de test reprise de task test:go,
+  # restreinte au paquet node/zkpow et passée en mode verbeux.
+  go-zkpow:
+    name: Go node/zkpow (copie ${{ matrix.copie }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 120
+    strategy:
+      fail-fast: false
+      matrix:
+        copie: [a, b]
+    env:
+      LOGS: ${{ github.workspace }}/journaux
+      E: bash ${{ github.workspace }}/outils/scripts/etape.sh
+      P: ${{ github.workspace }}/pearl
+      CGO_ENABLED: 1
+      CGO_LDFLAGS_ALLOW: .*zk_pow_ffi.*
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          repository: ${{ env.PEARL_REPO }}
+          ref: ${{ inputs.pearl_ref }}
+          path: pearl
+          persist-credentials: false
+      - uses: actions/setup-go@4a3601121dd01d1626a1e23e37211e3254c1c06c # v6
+        with:
+          go-version: '1.26.10'
+          cache: false
+      - uses: dtolnay/rust-toolchain@29eef336d9b2848a0b548edc03f92a220660cdb8 # stable
+        with:
+          components: rustfmt
+      - name: Environnement avant
+        run: bash outils/scripts/environnement.sh avant pearl
+
+      - name: 01 build:zk-cache
+        continue-on-error: true
+        run: $E 01-zk-cache "$P/zk-pow" cargo run --release --no-default-features --bin build_cache src/v4/api/v4_cache.bin src/v2/circuit/v2_cache.bin src/v1/v1_cache.bin
+      - name: 02 build:zk-gobind
+        continue-on-error: true
+        run: $E 02-zk-gobind "$P/zk-pow/bindings/go" cargo build --release
+      - name: 03 build:libxmss
+        continue-on-error: true
+        run: $E 03-libxmss "$P/xmss" make CC=gcc CXX=g++
+      - name: 04 go test node/zkpow
+        continue-on-error: true
+        env:
+          GORACE: history_size=7 halt_on_errors=1
+        run: $E 04-go-test "$P" go test -v -race -tags=rpctest,xmss,zkpow -test.timeout=45m ./node/zkpow/...
+
+      - name: Environnement après
+        if: always()
+        run: bash outils/scripts/environnement.sh apres pearl
+      - name: Résultats
+        if: always()
+        run: python3 outils/scripts/resultats.py "$LOGS" go-zkpow ${{ matrix.copie }}
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        if: always()
+        with:
+          name: journaux-go-zkpow-${{ matrix.copie }}
+          path: journaux
+      - name: Verdict
+        run: |
+          python3 - "$LOGS" <<'EOF'
+          import json, pathlib, sys
+          echecs = [json.loads(p.read_text())["etape"] for p in pathlib.Path(sys.argv[1]).glob("*.code.json")
+                    if json.loads(p.read_text())["code"] != 0]
+          print("Étapes en échec :", ", ".join(sorted(echecs)) or "aucune")
+          sys.exit(1 if echecs else 0)
+          EOF
+
+  comparaison:
+    name: Comparaison des copies
+    runs-on: ubuntu-latest
+    needs: [zk-pow, outils, plonky2, go-zkpow]
+    if: always()
+    steps:
+      - uses: actions/checkout@de0fac2e4500dabe0009e67214ff5f5447ce83dd # v6
+        with:
+          path: outils
+          persist-credentials: false
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          pattern: journaux-*
+          path: artefacts
+      - name: Comparer
+        run: |
+          python3 outils/scripts/comparer.py artefacts/*/resultats.json | tee comparaison.md
+          cat comparaison.md >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: comparaison
+          path: |
+            comparaison.md
+            comparaison.json
