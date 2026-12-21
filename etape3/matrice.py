@@ -156,6 +156,8 @@ def config(nom: str, travail: pathlib.Path, journaux: pathlib.Path) -> None:
         elems = [x for x in elements if x["exigence"] == e["id"]]
         if e.get("non_execute"):
             statut = NON_EXECUTE
+        elif e.get("sans_cas"):
+            statut = INDETERMINE
         else:
             statut = statut_ligne({x["statut"] for x in elems}) if elems else NON_EXECUTE
         compte = {s: sum(1 for x in elems if x["statut"] == s) for s in ORDRE}
@@ -200,8 +202,8 @@ def rendu(resultats: list[dict]) -> str:
         for r in resultats:
             ligne = next(x for x in r["lignes"] if x["id"] == id_)
             elems = [x for x in r["elements"] if x["exigence"] == id_]
-            if ligne.get("non_execute"):
-                attendu, observe, journal = "—", ligne["non_execute"], "—"
+            if ligne.get("non_execute") or ligne.get("sans_cas"):
+                attendu, observe, journal = "—", ligne.get("non_execute") or ligne["sans_cas"], "—"
             else:
                 attendus = sorted({x["attendu"] for x in elems if x["nature"] == "cas"})
                 attendu = "; ".join(attendus) if attendus else "réussite des tests officiels"

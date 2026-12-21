@@ -187,6 +187,15 @@ EXIGENCES = [
         "source": "Aucune : cas hors contrat ou non documentés",
         "interface": "C",
     },
+    {
+        "id": "E21",
+        "titre": "Une part (PlainProof) valide est acceptée par verify_plain_proof_ffi, en V2 et en V3",
+        "source": "Documentation de verify_plain_proof_ffi (« 0 = accepted ») ; guide V3 "
+        "(verify_plain_proof_for_cert_version)",
+        "interface": "C : verify_plain_proof_ffi",
+        "sans_cas": "Aucune part acceptée n'est publiée : la part dense officielle est sous le plancher de rang, "
+        "la part MoE est refusée par la règle dense seulement, et aucune part V3 n'existe dans le dépôt.",
+    },
 ]
 
 # Tests officiels rattachés aux exigences : (exigence, nom libtest, vecteurs recalculés par graines.py)
@@ -460,8 +469,7 @@ def construire(corpus: Corpus, blocs: dict, fx: dict) -> None:
     corpus.ajouter("E04-part-v2-en-v3", "E04", "plain", ENTETE_FIXTURE, None, fx["plain"], REJETEE,
                    "Guide V3 : « A share mined under V2 rules fails V3 verification »",
                    "zk-pow/src/v2/fixtures/v2_plain_proof.bin (minée en Legacy)",
-                   "Part dense minée en Legacy, vérifiée avec cert_version = 3 (non discriminant : cette part est "
-                   "déjà rejetée en V2 pour son rang)", arg1=3, arg2=0)
+                   "Part dense minée en Legacy, vérifiée avec cert_version = 3", arg1=3, arg2=0)
 
     # E05 : liaison à l'en-tête
     def modifie(e, **chg):
